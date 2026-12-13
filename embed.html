@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>たいやき積み</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; background:#fff7e6; overflow:hidden; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; }
+  canvas { display:block; touch-action:none; user-select:none; -webkit-user-select:none; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="480" height="480"></canvas></div>
+<script>
+(function(){
+  "use strict";
+  var cv = document.getElementById('cv');
+  var ctx = cv.getContext('2d');
+  var W = 480, H = 480;
+
+  function fit(){
+    var s = Math.min(window.innerWidth / W, window.innerHeight / H);
+    cv.style.width = (W * s) + 'px';
+    cv.style.height = (H * s) + 'px';
+  }
+  window.addEventListener('resize', fit);
+  fit();
+
+  var best = 0;
+  try { best = parseInt(localStorage.getItem('taiyakiTsumiBest') || '0', 10) || 0; } catch(e) {}
+
+  var PIECE_H = 34;          // 1段の高さ
+  var BASE_W = 170;          // 土台（お皿）の幅
+  var BASE_X = W / 2;
+  var BASE_TOP = H - 78;     // 土台の上面 y
+  var SWING_Y = 74;          // ぶら下がり位置
+
+  var state = 'title'; // title | swing | drop | over
+  var stack = [];      // {cx, w} 下から順
+  var cur = null;      // {cx, w, dir, speed, y, vy}
+  var lives = 3, score = 0, frame = 0;
+  var camY = 0;        // 積み上がったらカメラを下げる（画面座標への加算）
+  var msg = '', msgTimer = 0;
+  var fallingOff = null; // はみ出して落ちる破片 {cx,w,y,vy,rot,vr}
+  var laugh = 0; // 積めた瞬間、猫が笑う残りフレーム
+
+  function topInfo(){
+    if (stack.length === 0) return { cx: BASE_X, w: BASE_W, topY: BASE_TOP };
+    var t = stack[stack.length - 1];
+    return { cx: t.cx, w: t.w, topY: BASE_TOP - stack.length * PIECE_H };
+  }
+
+  function newPiece(){
+    var t = topInfo();
+    // spawn at the swing edge farther from the tower top, so an instant
+    // tap can never be a free "perfect" (the tower top is never there)
+    var edgeL = t.w / 2 + 6, edgeR = W - t.w / 2 - 6;
+    var spawnL = Math.abs(edgeL - t.cx) >= Math.abs(edgeR - t.cx);
+    cur = {
+      cx: spawnL ? edgeL : edgeR, w: t.w, y: SWING_Y, vy: 0,
+      dir: spawnL ? 1 : -1,
+      speed: 2.0 + Math.min(2.6, stack.length * 0.22)
+    };
+    state = 'swing';
+  }
+
+  function reset(){
+    stack = []; lives = 3; score = 0; camY = 0; msg = ''; msgTimer = 0; fallingOff = null; laugh = 0;
+    newPiece();
+  }
+
+  function drawTaiyaki(cx, y, w, rot){
+    // y は中心。w は全体の横幅。体：尾 = およそ 72:28
+    var h = PIECE_H - 4;
+    ctx.save();
+    ctx.translate(cx, y);
+    ctx.rotate(rot || 0);
+    var bw = w * 0.72;
+    var bx = -w / 2 + bw / 2;
+    // tail (right side, attached to the body)
+    ctx.fillStyle = '#d97b2f';
+    ctx.beginPath();
+    ctx.moveTo(w * 0.16, 0);
+    ctx.lineTo(w * 0.5, -h * 0.52);
+    ctx.lineTo(w * 0.5, h * 0.52);
+    ctx.closePath();
+    ctx.fill();
+    // body
+    ctx.fillStyle = '#e8893a';
+    ctx.beginPath();
+    ctx.ellipse(bx, 0, bw / 2, h / 2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#b85c1a';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    // scale arcs
+    ctx.beginPath();
+    ctx.arc(bx - bw * 0.12, 0, h * 0.30, -1.1, 1.1);
+    ctx.arc(bx + bw * 0.18, 0, h * 0.30, -1.1, 1.1);
+    ctx.stroke();
+    // eye
+    ctx.fillStyle = '#5b3413';
+    ctx.beginPath();
+    ctx.arc(bx - bw * 0.32, -h * 0.16, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // はちわれ猫（たいやきのアバター準拠：黒い顔に細い白の楔ブレイズ、大きな黄緑の目、
+  // ピンクの鼻と耳の内側、オリーブ緑の首輪＋黒い留め具＋橙のたいやきチャーム）
+  function drawCat(x, y){
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(0.72, 0.72);
+    // ears (black, pink inner)
+    ctx.fillStyle = '#2b2b2b';
+    ctx.beginPath();
+    ctx.moveTo(-34, -16); ctx.lineTo(-29, -46); ctx.lineTo(-8, -27); ctx.closePath();
+    ctx.moveTo(34, -16); ctx.lineTo(29, -46); ctx.lineTo(8, -27); ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#f2a7bb';
+    ctx.beginPath();
+    ctx.moveTo(-28, -22); ctx.lineTo(-25, -38); ctx.lineTo(-14, -26); ctx.closePath();
+    ctx.moveTo(28, -22); ctx.lineTo(25, -38); ctx.lineTo(14, -26); ctx.closePath();
+    ctx.fill();
+    // face base: black
+    ctx.fillStyle = '#2b2b2b';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 38, 33, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // white blaze: the black parts just above the glabella (wedge tip at y=-23, per the avatar reference), widening to the muzzle
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(0, -23);
+    ctx.lineTo(13, 2);
+    ctx.lineTo(19, 16);
+    ctx.quadraticCurveTo(19, 30, 0, 31);
+    ctx.quadraticCurveTo(-19, 30, -19, 16);
+    ctx.lineTo(-13, 2);
+    ctx.closePath();
+    ctx.fill();
+    if (laugh > 0){
+      // laughing: happy closed eyes (light arcs on the black)
+      ctx.strokeStyle = '#e8e8e8';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(-19, -3, 6.5, Math.PI * 1.12, Math.PI * 1.88);
+      ctx.arc(19, -3, 6.5, Math.PI * 1.12, Math.PI * 1.88);
+      ctx.stroke();
+    } else {
+    // eyes: large, yellow-green, on the black
+    ctx.fillStyle = '#c8d94e';
+    ctx.beginPath();
+    ctx.ellipse(-19, -5, 7.5, 8.5, 0, 0, Math.PI * 2);
+    ctx.ellipse(19, -5, 7.5, 8.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#1c1c1c';
+    ctx.beginPath();
+    ctx.ellipse(-19, -5, 3.2, 5.8, 0, 0, Math.PI * 2);
+    ctx.ellipse(19, -5, 3.2, 5.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(-21, -9, 1.8, 0, Math.PI * 2);
+    ctx.arc(17, -9, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+    }
+    // nose + mouth on the white muzzle
+    ctx.fillStyle = '#f2a0b5';
+    ctx.beginPath();
+    ctx.moveTo(-4.5, 9); ctx.lineTo(4.5, 9); ctx.lineTo(0, 14.5); ctx.closePath();
+    ctx.fill();
+    if (laugh > 0){
+      // laughing: open smile with a little tongue
+      ctx.fillStyle = '#a33b4e';
+      ctx.beginPath();
+      ctx.ellipse(0, 20, 7, 5.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f2a0b5';
+      ctx.beginPath();
+      ctx.ellipse(0, 22.5, 3.6, 2.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+    ctx.strokeStyle = '#2b2b2b';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(-4.5, 15, 4.5, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.arc(4.5, 15, 4.5, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.stroke();
+    }
+    // whiskers
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(-37, 4); ctx.lineTo(-23, 7);
+    ctx.moveTo(-37, 12); ctx.lineTo(-23, 12);
+    ctx.moveTo(37, 4); ctx.lineTo(23, 7);
+    ctx.moveTo(37, 12); ctx.lineTo(23, 12);
+    ctx.stroke();
+    // collar: olive green + black clasp + taiyaki charm
+    ctx.strokeStyle = '#7a8446';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.arc(0, 24, 27, 0.2 * Math.PI, 0.8 * Math.PI);
+    ctx.stroke();
+    ctx.fillStyle = '#1c1c1c';
+    ctx.fillRect(-7, 42, 14, 7);
+    drawTaiyaki(0, 58, 26, 0);
+    ctx.restore();
+  }
+
+  function draw(){
+    ctx.fillStyle = '#fff7e6';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ffe9c4';
+    ctx.fillRect(0, H - 52, W, 52);
+
+    // stacked pieces (bottom-up)
+    for (var i = 0; i < stack.length; i++){
+      var cy = BASE_TOP - (i + 0.5) * PIECE_H + camY;
+      if (cy < -40 || cy > H + 40) continue;
+      drawTaiyaki(stack[i].cx, cy, stack[i].w, 0);
+    }
+    // base plate
+    ctx.fillStyle = '#8a5a2b';
+    ctx.fillRect(BASE_X - BASE_W / 2 - 14, BASE_TOP + camY, BASE_W + 28, 10);
+    ctx.fillStyle = '#6e4520';
+    ctx.fillRect(BASE_X - 40, BASE_TOP + 10 + camY, 80, 8);
+
+    // falling-off fragment (screen coords: no camY)
+    if (fallingOff){
+      drawTaiyaki(fallingOff.cx, fallingOff.y, fallingOff.w, fallingOff.rot);
+    }
+
+    // swinging / dropping piece (screen coords: always near the top, no camY)
+    if ((state === 'swing' || state === 'drop') && cur){
+      // string from top
+      ctx.strokeStyle = '#b08954';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cur.cx, 0);
+      ctx.lineTo(cur.cx, cur.y - PIECE_H / 2);
+      ctx.stroke();
+      drawTaiyaki(cur.cx, cur.y, cur.w, 0);
+    }
+
+    drawCat(52, H - 88 - (laugh > 0 ? Math.abs(Math.sin(frame * 0.35)) * 4 : 0));
+
+    // HUD
+    ctx.fillStyle = '#5b3413';
+    ctx.font = 'bold 22px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('たかさ ' + score, 14, 32);
+    ctx.textAlign = 'right';
+    var hearts = '';
+    for (var h = 0; h < lives; h++) hearts += '♥';
+    ctx.fillStyle = '#e2543e';
+    ctx.fillText(hearts, W - 14, 32);
+
+    if (msgTimer > 0){
+      ctx.fillStyle = '#e8893a';
+      ctx.font = 'bold 26px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(msg, W / 2, 130);
+    }
+
+    if (state === 'title'){
+      ctx.fillStyle = 'rgba(255,247,230,0.85)';
+      ctx.fillRect(0, 0, W, H);
+      // demo stack
+      drawTaiyaki(W / 2, 190, 170, 0);
+      drawTaiyaki(W / 2 + 6, 156, 150, 0);
+      drawTaiyaki(W / 2 - 4, 122, 128, 0);
+      ctx.fillStyle = '#5b3413';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 42px sans-serif';
+      ctx.fillText('たいやき積み', W / 2, 262);
+      ctx.font = '18px sans-serif';
+      ctx.fillText('左右にゆれる たいやきを、タップで落として積もう！', W / 2, 300);
+      ctx.fillText('はみ出た分は落ちちゃうよ。ぴったりだとボーナス', W / 2, 326);
+      ctx.font = 'bold 22px sans-serif';
+      ctx.fillText('タップでスタート', W / 2, 386);
+      if (best > 0){
+        ctx.font = '16px sans-serif';
+        ctx.fillText('ベスト ' + best + ' だん', W / 2, 418);
+      }
+    }
+    if (state === 'over'){
+      ctx.fillStyle = 'rgba(43,43,43,0.55)';
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 36px sans-serif';
+      ctx.fillText('おしまい！', W / 2, 200);
+      ctx.font = 'bold 26px sans-serif';
+      ctx.fillText(score + ' だん 積めたよ', W / 2, 252);
+      ctx.font = '18px sans-serif';
+      ctx.fillText('ベスト ' + best + ' だん', W / 2, 286);
+      ctx.font = 'bold 20px sans-serif';
+      if (performance.now() - overAt > 800) ctx.fillText('タップでもういちど', W / 2, 348);
+    }
+  }
+
+  function landPiece(){
+    var t = topInfo();
+    var left = Math.max(cur.cx - cur.w / 2, t.cx - t.w / 2);
+    var right = Math.min(cur.cx + cur.w / 2, t.cx + t.w / 2);
+    var overlap = right - left;
+    if (overlap <= 8){
+      // complete miss
+      fallingOff = { cx: cur.cx, w: cur.w, y: cur.y, vy: cur.vy, rot: 0, vr: 0.06 };
+      lives--;
+      msg = 'おっこちた…'; msgTimer = 55;
+      if (lives <= 0){ finish(); return; }
+      newPiece();
+      return;
+    }
+    var offset = Math.abs(cur.cx - t.cx);
+    // overhang fragment falls (not on a perfect drop: nothing was shaved)
+    if (overlap < cur.w - 2 && offset >= 7){
+      var fcx = (cur.cx < t.cx) ? (cur.cx - cur.w / 2 + left) / 2 : (right + cur.cx + cur.w / 2) / 2;
+      fallingOff = { cx: fcx, w: cur.w - overlap, y: cur.y, vy: 2, rot: 0, vr: cur.cx < t.cx ? -0.05 : 0.05 };
+    }
+    if (offset < 7){
+      msg = 'ぴったり！'; msgTimer = 55; laugh = 70;
+      overlap = Math.min(cur.w + 6, BASE_W); // tiny regrow bonus, capped
+      stack.push({ cx: t.cx, w: overlap });
+    } else {
+      stack.push({ cx: (left + right) / 2, w: overlap });
+    }
+    if (offset >= 7) laugh = 45;
+    score = stack.length;
+    // camera: keep the top of the stack at y=200 on screen (clear of the swinging piece)
+    var topY = BASE_TOP - stack.length * PIECE_H + camY;
+    if (topY < 200){ var dCam = 200 - topY; camY += dCam; if (fallingOff) fallingOff.y += dCam; }
+    newPiece();
+  }
+
+  var overAt = 0;
+  function finish(){
+    overAt = performance.now();
+    state = 'over';
+    if (score > best){
+      best = score;
+      try { localStorage.setItem('taiyakiTsumiBest', String(best)); } catch(e) {}
+    }
+  }
+
+  function logic(){
+    frame++;
+    if (msgTimer > 0) msgTimer--;
+    if (laugh > 0) laugh--;
+    if (fallingOff){
+      fallingOff.y += fallingOff.vy;
+      fallingOff.vy += 0.5;
+      fallingOff.rot += fallingOff.vr;
+      if (fallingOff.y > H + 60) fallingOff = null;
+    }
+    if (state === 'swing' && cur){
+      cur.cx += cur.dir * cur.speed;
+      if (cur.cx < cur.w / 2 + 6){ cur.cx = cur.w / 2 + 6; cur.dir = 1; }
+      if (cur.cx > W - cur.w / 2 - 6){ cur.cx = W - cur.w / 2 - 6; cur.dir = -1; }
+    } else if (state === 'drop' && cur){
+      cur.vy += 0.9;
+      cur.y += cur.vy;
+      var t = topInfo();
+      var landY = t.topY + camY - PIECE_H / 2; // landing point in screen coords
+      if (cur.y >= landY){
+        cur.y = landY;
+        landPiece();
+      }
+    }
+  }
+  var lastTs = 0, accMs = 0;
+  function step(ts){
+    requestAnimationFrame(step);
+    if (ts === undefined) ts = performance.now();
+    if (lastTs === 0) lastTs = ts;
+    var dt = ts - lastTs; lastTs = ts;
+    if (dt < 0) dt = 0; if (dt > 250) dt = 250;
+    accMs += dt;
+    var n = 0;
+    while (accMs >= 1000 / 60 && n < 4){ logic(); accMs -= 1000 / 60; n++; }
+    if (n === 4) accMs = 0;
+    if (n > 0) draw();
+  }
+
+
+  cv.addEventListener('pointerdown', function(e){
+    e.preventDefault();
+    if (state === 'title'){ reset(); state = 'swing'; }
+    else if (state === 'over'){ if (performance.now() - overAt < 800) return; reset(); state = 'swing'; }
+    else if (state === 'swing'){ state = 'drop'; cur.vy = 1; }
+  });
+
+  reset();
+  state = 'title';
+  requestAnimationFrame(step);
+})();
+</script>
+</body>
+</html>
